@@ -1,0 +1,6 @@
+---
+- name: Install git
+  ansible.builtin.dnf5:
+    name: git
+    state: present
+  become: true

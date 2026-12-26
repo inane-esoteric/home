@@ -1,0 +1,35 @@
+---
+- name: Install Tailscale
+  community.general.pacman:
+    name: tailscale
+    state: present
+  become: true
+
+- name: Enable and start tailscaled
+  ansible.builtin.systemd_service:
+    name: tailscaled
+    enabled: true
+    state: started
+  become: true
+
+- name: Check whether this machine is on the tailnet
+  ansible.builtin.command: tailscale status --json
+  become: true
+  register: tailscale_status
+  changed_when: false
+  failed_when: false
+  # Read-only, so it's safe to run in --check mode too
+  check_mode: false
+
+# This machine joins the tailnet with an interactive login, so the
+# playbook only says what to do. Nothing is printed once it's connected.
+- name: Tell the user to log in to Tailscale
+  ansible.builtin.debug:
+    msg: >-
+      This machine isn't on the tailnet yet. On {{ inventory_hostname }},
+      run `sudo tailscale up` and open the login link it prints.
+      Optional: to choose this machine's name on the tailnet, run
+      `sudo tailscale up --hostname=<name>` instead.
+  when: >-
+    tailscale_status.rc != 0
+    or (tailscale_status.stdout | from_json).BackendState != 'Running'

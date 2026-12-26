@@ -1,0 +1,34 @@
+---
+# Key-only: the password is locked, so the account can't log in at the
+# console or in Cockpit, use su, or authenticate to sudo with a password.
+# SSH key logins still work because Fedora's sshd uses PAM (UsePAM yes).
+# groups: '' with append: false removes it from every supplementary
+# group (wheel included), so its only privilege is the sudoers file below.
+- name: Lock down the ansible account
+  ansible.builtin.user:
+    name: "{{ ansible_user }}"
+    shell: /bin/bash
+    password_lock: true
+    groups: ''
+    append: false
+  become: true
+
+# exclusive: true removes any key not listed here, so rotating the
+# runner's key is just a change to ansible_ssh_pubkey.
+- name: Set the ansible account's authorized keys
+  ansible.posix.authorized_key:
+    user: "{{ ansible_user }}"
+    key: "{{ ansible_ssh_pubkey }}"
+    exclusive: true
+    manage_dir: true
+  become: true
+
+- name: Grant the ansible account passwordless sudo
+  ansible.builtin.copy:
+    dest: /etc/sudoers.d/{{ ansible_user }}
+    content: "{{ ansible_user }} ALL=(ALL) NOPASSWD: ALL\n"
+    owner: root
+    group: root
+    mode: '0440'
+    validate: visudo -cf %s
+  become: true

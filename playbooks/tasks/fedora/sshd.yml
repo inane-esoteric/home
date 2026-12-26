@@ -1,0 +1,90 @@
+---
+# Installed before sshd is hardened, so the primary user always has a key
+# in place when password logins go off. If the key file is missing on the
+# runner, or primary_user doesn't exist on the target, the play stops
+# here, before sshd is changed.
+# exclusive: false keeps keys added from other devices.
+# The module sets the SELinux label sshd needs on authorized_keys.
+- name: Install the primary user's SSH key
+  ansible.posix.authorized_key:
+    user: "{{ primary_user }}"
+    key: "{{ lookup('ansible.builtin.file', primary_user_pubkey_file) }}"
+    exclusive: false
+    manage_dir: true
+  become: true
+
+# The Fedora installer writes this file when "Allow root SSH login with
+# password" is ticked. It sets PermitRootLogin yes, and its "01-" prefix
+# loads before the hardening drop-in below, so it would win.
+- name: Remove the installer's root login drop-in
+  ansible.builtin.file:
+    path: /etc/ssh/sshd_config.d/01-permitrootlogin.conf
+    state: absent
+  become: true
+  notify: Reload sshd
+
+- name: Install the sshd hardening drop-in
+  ansible.builtin.copy:
+    dest: /etc/ssh/sshd_config.d/10-hardening.conf
+    owner: root
+    group: root
+    mode: '0600'
+    # Tests this file alone as an sshd config. The handler then tests
+    # the full config before reloading.
+    validate: /usr/sbin/sshd -t -f %s
+    content: |
+      # Managed by Ansible. Local changes will be overwritten.
+      #
+      # sshd keeps the FIRST value it reads for each setting, and Fedora includes
+      # sshd_config.d/*.conf at the top of sshd_config. The low "10-" prefix makes
+      # this file load before Fedora's own drop-ins (40-redhat-crypto-policies.conf,
+      # 50-redhat.conf), so these values win.
+      # Check the result with: sudo sshd -T
+
+      # Never allow logging in directly as root, even with a key.
+      # Admin access goes through a normal user plus sudo instead.
+      PermitRootLogin no
+
+      # Refuse password logins. Users can only log in with an SSH key,
+      # which stops password guessing entirely.
+      PasswordAuthentication no
+
+      # Disable keyboard-interactive auth, the other route PAM can use to
+      # prompt for a password. Fedora already sets this to no; it's repeated
+      # here so this file is complete on its own.
+      KbdInteractiveAuthentication no
+
+      # Require a public key to log in, and nothing else.
+      AuthenticationMethods publickey
+
+      # Only these users may log in over SSH; everyone else is refused.
+      AllowUsers {{ [ansible_user, primary_user] | unique | join(' ') }}
+
+      # Don't allow remote graphical apps to display on the client.
+      # Fedora's 50-redhat.conf turns this on; a server has no use for it.
+      X11Forwarding no
+
+      # Don't let clients forward their ssh-agent to this machine. A forwarded
+      # agent could be used by anyone with root here to log in elsewhere as you.
+      AllowAgentForwarding no
+
+      # Disconnect after 3 failed authentication attempts per connection.
+      MaxAuthTries 3
+
+      # Give clients 30 seconds to finish logging in before disconnecting them
+      # (the default is 2 minutes), so unfinished connections don't pile up.
+      LoginGraceTime 30
+  become: true
+  notify: Reload sshd
+
+- name: Keep sshd enabled and running
+  ansible.builtin.systemd_service:
+    name: sshd
+    enabled: true
+    state: started
+  become: true
+
+# Apply the hardening now rather than at the end of the play, so the
+# machine isn't left open to password logins if a later task fails.
+- name: Apply sshd changes now
+  ansible.builtin.meta: flush_handlers

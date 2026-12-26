@@ -10,7 +10,7 @@
       {{ lookup('ansible.builtin.file',
            (lookup('ansible.builtin.config', 'DEFAULT_PRIVATE_KEY_FILE')
             | expanduser) ~ '.pub') }}
- 
+
     # The same private key file, read in so Ansible can unlock it with
     # ansible_private_key_passphrase from the vault and load it into its own
     # SSH agent (needs ssh_agent = auto in ansible.cfg). The key stays
@@ -19,217 +19,24 @@
       {{ lookup('ansible.builtin.file',
            lookup('ansible.builtin.config', 'DEFAULT_PRIVATE_KEY_FILE')
            | expanduser) }}
- 
+
     # The primary user's public key on the runner, created by hand with
     # ssh-keygen. Installed for primary_user (jd) on the target.
     primary_user_pubkey_file: ~/.ssh/id_ed25519.pub
- 
+
   tasks:
-    ### Give the primary user SSH key access
- 
-    # Installed before sshd is hardened, so the primary user always has a key
-    # in place when password logins go off. If the key file is missing on the
-    # runner, or primary_user doesn't exist on the target, the play stops
-    # here, before anything changes.
-    # exclusive: false keeps keys added from other devices.
-    # The module sets the SELinux label sshd needs on authorized_keys.
-    - name: Install the primary user's SSH key
-      ansible.posix.authorized_key:
-        user: "{{ primary_user }}"
-        key: "{{ lookup('ansible.builtin.file', primary_user_pubkey_file) }}"
-        exclusive: false
-        manage_dir: true
-      become: true
- 
-    ### Harden the ansible account
- 
-    # Key-only: the password is locked, so the account can't log in at the
-    # console or in Cockpit, use su, or authenticate to sudo with a password.
-    # SSH key logins still work because Fedora's sshd uses PAM (UsePAM yes).
-    # groups: '' with append: false removes it from every supplementary
-    # group (wheel included), so its only privilege is the sudoers file below.
-    - name: Lock down the ansible account
-      ansible.builtin.user:
-        name: "{{ ansible_user }}"
-        shell: /bin/bash
-        password_lock: true
-        groups: ''
-        append: false
-      become: true
- 
-    # exclusive: true removes any key not listed here, so rotating the
-    # runner's key is just a change to ansible_ssh_pubkey.
-    - name: Set the ansible account's authorized keys
-      ansible.posix.authorized_key:
-        user: "{{ ansible_user }}"
-        key: "{{ ansible_ssh_pubkey }}"
-        exclusive: true
-        manage_dir: true
-      become: true
- 
-    - name: Grant the ansible account passwordless sudo
-      ansible.builtin.copy:
-        dest: /etc/sudoers.d/{{ ansible_user }}
-        content: "{{ ansible_user }} ALL=(ALL) NOPASSWD: ALL\n"
-        owner: root
-        group: root
-        mode: '0440'
-        validate: visudo -cf %s
-      become: true
- 
-    ### Harden sshd
- 
-    # The Fedora installer writes this file when "Allow root SSH login with
-    # password" is ticked. It sets PermitRootLogin yes, and its "01-" prefix
-    # loads before the hardening drop-in below, so it would win.
-    - name: Remove the installer's root login drop-in
-      ansible.builtin.file:
-        path: /etc/ssh/sshd_config.d/01-permitrootlogin.conf
-        state: absent
-      become: true
-      notify: Reload sshd
- 
-    - name: Install the sshd hardening drop-in
-      ansible.builtin.copy:
-        dest: /etc/ssh/sshd_config.d/10-hardening.conf
-        owner: root
-        group: root
-        mode: '0600'
-        # Tests this file alone as an sshd config. The handler then tests
-        # the full config before reloading.
-        validate: /usr/sbin/sshd -t -f %s
-        content: |
-          # Managed by Ansible. Local changes will be overwritten.
-          #
-          # sshd keeps the FIRST value it reads for each setting, and Fedora includes
-          # sshd_config.d/*.conf at the top of sshd_config. The low "10-" prefix makes
-          # this file load before Fedora's own drop-ins (40-redhat-crypto-policies.conf,
-          # 50-redhat.conf), so these values win.
-          # Check the result with: sudo sshd -T
- 
-          # Never allow logging in directly as root, even with a key.
-          # Admin access goes through a normal user plus sudo instead.
-          PermitRootLogin no
- 
-          # Refuse password logins. Users can only log in with an SSH key,
-          # which stops password guessing entirely.
-          PasswordAuthentication no
- 
-          # Disable keyboard-interactive auth, the other route PAM can use to
-          # prompt for a password. Fedora already sets this to no; it's repeated
-          # here so this file is complete on its own.
-          KbdInteractiveAuthentication no
- 
-          # Require a public key to log in, and nothing else.
-          AuthenticationMethods publickey
- 
-          # Only these users may log in over SSH; everyone else is refused.
-          AllowUsers {{ [ansible_user, primary_user] | unique | join(' ') }}
- 
-          # Don't allow remote graphical apps to display on the client.
-          # Fedora's 50-redhat.conf turns this on; a server has no use for it.
-          X11Forwarding no
- 
-          # Don't let clients forward their ssh-agent to this machine. A forwarded
-          # agent could be used by anyone with root here to log in elsewhere as you.
-          AllowAgentForwarding no
- 
-          # Disconnect after 3 failed authentication attempts per connection.
-          MaxAuthTries 3
- 
-          # Give clients 30 seconds to finish logging in before disconnecting them
-          # (the default is 2 minutes), so unfinished connections don't pile up.
-          LoginGraceTime 30
-      become: true
-      notify: Reload sshd
- 
-    - name: Keep sshd enabled and running
-      ansible.builtin.systemd_service:
-        name: sshd
-        enabled: true
-        state: started
-      become: true
- 
-    # Apply the hardening now rather than at the end of the play, so the
-    # machine isn't left open to password logins if a later task fails.
-    - name: Apply sshd changes now
-      ansible.builtin.meta: flush_handlers
- 
-    ### Tailscale
-    # Tailscale isn't in Fedora's repos, so it comes from Tailscale's own.
- 
-    # Imported up front so dnf can check the package signature without
-    # asking to trust the key.
-    - name: Import Tailscale's package signing key
-      ansible.builtin.rpm_key:
-        key: https://pkgs.tailscale.com/stable/fedora/repo.gpg
-        state: present
-      become: true
- 
-    # The same settings as Tailscale's own tailscale.repo, except
-    # repo_gpgcheck is off. dnf5 can't import a key for repo metadata checks
-    # without a prompt, so it would hang or fail here. Every package is still
-    # signature-checked (gpgcheck), which is how Fedora's own repos work.
-    - name: Add the Tailscale repo
-      ansible.builtin.yum_repository:
-        name: tailscale-stable
-        description: Tailscale stable
-        file: tailscale
-        baseurl: https://pkgs.tailscale.com/stable/fedora/$basearch
-        enabled: true
-        gpgcheck: true
-        repo_gpgcheck: false
-        gpgkey: https://pkgs.tailscale.com/stable/fedora/repo.gpg
-      become: true
- 
-    - name: Install Tailscale
-      ansible.builtin.dnf5:
-        name: tailscale
-        state: present
-      become: true
- 
-    - name: Enable and start tailscaled
-      ansible.builtin.systemd_service:
-        name: tailscaled
-        enabled: true
-        state: started
-      become: true
- 
-    - name: Check whether this machine is on the tailnet
-      ansible.builtin.command: tailscale status --json
-      become: true
-      register: tailscale_status
-      changed_when: false
-      failed_when: false
-      # Read-only, so it's safe to run in --check mode too
-      check_mode: false
- 
-    # Joins with the auth key from the vault, and only when not already
-    # connected, so a re-run doesn't log in again. no_log keeps the key out
-    # of Ansible's output. The machine's tailnet name defaults to its hostname.
-    - name: Log in to Tailscale
-      ansible.builtin.command:
-        argv: [tailscale, up, "--auth-key={{ server_tailscale_key }}"]
-      become: true
-      no_log: true
-      when: >-
-        tailscale_status.rc != 0
-        or (tailscale_status.stdout | from_json).BackendState != 'Running'
- 
+    - name: Harden the ansible account
+      ansible.builtin.import_tasks: tasks/fedora/ansible-user.yml
+
+    - name: Set up SSH access and harden sshd
+      ansible.builtin.import_tasks: tasks/fedora/sshd.yml
+
+    - name: Install general packages
+      ansible.builtin.import_tasks: tasks/fedora/packages.yml
+
+    - name: Set up Tailscale
+      ansible.builtin.import_tasks: tasks/fedora/tailscale.yml
+
   handlers:
-    # Handlers run in the order listed here, so the full config is tested
-    # (drop-ins and main file together) before sshd reloads it. A failure
-    # stops the play with sshd still running its old config.
-    - name: Check the full sshd config
-      ansible.builtin.command: /usr/sbin/sshd -t
-      become: true
-      changed_when: false
-      listen: Reload sshd
- 
-    - name: Reload sshd service
-      ansible.builtin.systemd_service:
-        name: sshd
-        state: reloaded
-      become: true
-      listen: Reload sshd
- 
+    - name: Load the sshd handlers
+      ansible.builtin.import_tasks: handlers/fedora/sshd.yml

@@ -1,0 +1,16 @@
+---
+# Handlers run in the order listed here, so the full config is tested
+# (drop-ins and main file together) before sshd reloads it. A failure
+# stops the play with sshd still running its old config.
+- name: Check the full sshd config
+  ansible.builtin.command: /usr/sbin/sshd -t
+  become: true
+  changed_when: false
+  listen: Reload sshd
+
+- name: Reload sshd service
+  ansible.builtin.systemd_service:
+    name: sshd
+    state: reloaded
+  become: true
+  listen: Reload sshd

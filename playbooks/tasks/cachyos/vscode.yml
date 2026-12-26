@@ -1,0 +1,47 @@
+---
+# Built from the AUR at a commit that has been reviewed by hand, set by
+# vscode_aur_commit and vscode_version in the playbook. To update: review
+# `git diff <old commit> <new commit>` in the AUR repo, then change both.
+# To stop `paru -Syu` upgrading past the pin, add visual-studio-code-bin to
+# IgnorePkg in /etc/pacman.conf.
+
+# Needed by makepkg to build the package
+- name: Install build tools
+  community.general.pacman:
+    name: base-devel
+    state: present
+  become: true
+
+# Fails when VS Code isn't installed, which counts as "needs installing"
+- name: Read the installed VS Code version
+  ansible.builtin.command: pacman -Q visual-studio-code-bin
+  register: vscode_installed
+  changed_when: false
+  failed_when: false
+  # Read-only, so it's safe to run in --check mode too
+  check_mode: false
+
+# No become: makepkg refuses to run as root. It runs as the ansible account
+# and calls sudo itself for the install.
+- name: Build and install the pinned VS Code
+  when: (vscode_installed.stdout | trim) != ('visual-studio-code-bin ' ~ vscode_version)
+  block:
+    - name: Fetch the reviewed package files
+      ansible.builtin.git:
+        repo: https://aur.archlinux.org/visual-studio-code-bin.git
+        dest: ~/aur/visual-studio-code-bin
+        version: "{{ vscode_aur_commit }}"
+        force: true
+
+    # -s: install missing dependencies, -i: install the built package,
+    # -f: rebuild even if an earlier build is there
+    - name: Build and install the package
+      ansible.builtin.command:
+        cmd: makepkg -sif --noconfirm
+        chdir: ~/aur/visual-studio-code-bin
+
+- name: Set the default EDITOR to VS Code
+  ansible.builtin.command: fish -c 'set -Ux EDITOR "code --wait"'
+  become: true
+  become_user: "{{ primary_user }}"
+  changed_when: false

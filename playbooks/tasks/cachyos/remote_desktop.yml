@@ -1,0 +1,200 @@
+---
+# GNOME's remote login. An RDP client connects with the RDP username and
+# password from the vault, gets GDM's login screen, and logs in there
+# with a normal account password. Nobody needs to be logged in at the
+# machine first, so it works after a restart. GNOME's remote login needs
+# GDM as the login screen, so this replaces SDDM. Plasma can still be
+# chosen from GDM's session menu at the machine; remote sessions are GNOME.
+
+- name: Install GNOME, GDM and GNOME Remote Desktop
+  community.general.pacman:
+    name:
+      - gdm
+      - gnome-shell
+      - gnome-session
+      - gnome-control-center
+      - gnome-console
+      - nautilus
+      - gnome-remote-desktop
+    state: present
+  become: true
+
+# Only one login screen can be enabled at a time. Find the current one
+# through the display-manager.service link, and disable it if it isn't GDM.
+- name: Find the current login screen
+  ansible.builtin.stat:
+    path: /etc/systemd/system/display-manager.service
+  register: display_manager
+
+- name: Disable the current login screen
+  ansible.builtin.systemd_service:
+    name: "{{ display_manager.stat.lnk_source | basename }}"
+    enabled: false
+  become: true
+  when:
+    - display_manager.stat.islnk | default(false)
+    - (display_manager.stat.lnk_source | basename) != 'gdm.service'
+
+# Takes effect at the next boot. GDM isn't started now, so the current
+# desktop session isn't interrupted.
+- name: Enable GDM as the login screen
+  ansible.builtin.systemd_service:
+    name: gdm
+    enabled: true
+  become: true
+  register: gdm_enabled
+
+# The RDP certificate lives in the gnome-remote-desktop system user's home
+- name: Look up the GNOME Remote Desktop user
+  ansible.builtin.getent:
+    database: passwd
+    key: gnome-remote-desktop
+
+- name: Set the RDP certificate folder
+  ansible.builtin.set_fact:
+    grd_tls_dir: "{{ ansible_facts.getent_passwd['gnome-remote-desktop'][4] }}/.local/share/gnome-remote-desktop"
+
+- name: Create the RDP certificate folder
+  ansible.builtin.file:
+    path: "{{ grd_tls_dir }}"
+    state: directory
+    owner: gnome-remote-desktop
+    group: gnome-remote-desktop
+    mode: '0700'
+  become: true
+
+# Self-signed, so RDP clients warn on first connect. creates: means it's
+# made once and kept, so the certificate clients remember stays the same.
+- name: Create the RDP certificate
+  ansible.builtin.command:
+    argv:
+      - openssl
+      - req
+      - -new
+      - -x509
+      - -nodes
+      - -newkey
+      - rsa:4096
+      - -days
+      - '3650'
+      - -subj
+      - /CN={{ inventory_hostname }}
+      - -keyout
+      - "{{ grd_tls_dir }}/tls.key"
+      - -out
+      - "{{ grd_tls_dir }}/tls.crt"
+    creates: "{{ grd_tls_dir }}/tls.crt"
+  become: true
+
+# Skipped in --check mode, where the certificate isn't actually created
+- name: Set the RDP certificate's ownership
+  ansible.builtin.file:
+    path: "{{ grd_tls_dir }}/{{ item.name }}"
+    owner: gnome-remote-desktop
+    group: gnome-remote-desktop
+    mode: "{{ item.mode }}"
+  loop:
+    - { name: tls.key, mode: '0600' }
+    - { name: tls.crt, mode: '0644' }
+  become: true
+  when: not ansible_check_mode
+
+# --show-credentials includes the RDP password, hence no_log. If grdctl
+# can't answer, the settings below are all applied and report any error.
+- name: Read GNOME Remote Desktop's settings
+  ansible.builtin.command: grdctl --system status --show-credentials
+  become: true
+  register: grd_status
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  no_log: true
+
+- name: Set the RDP certificate in GNOME Remote Desktop
+  ansible.builtin.command:
+    argv: [grdctl, --system, rdp, "set-tls-{{ item.setting }}", "{{ grd_tls_dir }}/{{ item.file }}"]
+  loop:
+    - { setting: key, file: tls.key, shown_as: TLS key }
+    - { setting: cert, file: tls.crt, shown_as: TLS certificate }
+  loop_control:
+    label: "{{ item.setting }}"
+  become: true
+  when: >-
+    (item.shown_as ~ ': ' ~ grd_tls_dir ~ '/' ~ item.file)
+    not in grd_status.stdout
+
+# The first login prompt: what the RDP client asks for before GDM's
+# login screen appears. Separate from any account's password.
+- name: Set the RDP username and password
+  ansible.builtin.command:
+    argv: [grdctl, --system, rdp, set-credentials, "{{ desktop_rdp_username }}", "{{ desktop_rdp_password }}"]
+  become: true
+  no_log: true
+  when: >-
+    ('Username: ' ~ desktop_rdp_username) not in grd_status.stdout
+    or ('Password: ' ~ desktop_rdp_password) not in grd_status.stdout
+
+- name: Turn on GNOME Remote Desktop's RDP
+  ansible.builtin.command: grdctl --system rdp enable
+  become: true
+  when: "'Status: enabled' not in grd_status.stdout"
+
+# Starts at the next boot along with GDM. Not started now, since it
+# needs GDM to show the login screen.
+- name: Enable GNOME Remote Desktop's remote login service
+  ansible.builtin.systemd_service:
+    name: gnome-remote-desktop
+    enabled: true
+  become: true
+
+# Allow RDP only when it arrives over Tailscale. Matching the interface
+# rather than addresses means nothing on the internet can reach it,
+# with no IPs to keep up to date.
+- name: Allow RDP from the tailnet
+  community.general.ufw:
+    rule: allow
+    direction: in
+    interface: tailscale0
+    port: '3389'
+    proto: tcp
+    comment: RDP over Tailscale
+  become: true
+
+# Also allow RDP from the local network. These are the fixed private
+# address ranges home and office networks use, so there's nothing to
+# keep up to date. Internet addresses are never in these ranges.
+- name: Allow RDP from the local network
+  community.general.ufw:
+    rule: allow
+    direction: in
+    from_ip: "{{ item }}"
+    port: '3389'
+    proto: tcp
+    comment: RDP from LAN
+  loop:
+    - 10.0.0.0/8
+    - 172.16.0.0/12
+    - 192.168.0.0/16
+  become: true
+
+# A suspended machine can't be reached over SSH, RDP or Tailscale.
+# Masking these targets blocks sleep system-wide, including GDM's own
+# suspend at the login screen and whatever the desktop's power settings say.
+- name: Stop the machine from sleeping
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    masked: true
+  loop:
+    - sleep.target
+    - suspend.target
+    - hibernate.target
+    - hybrid-sleep.target
+    - suspend-then-hibernate.target
+  become: true
+
+- name: Tell the user to restart
+  ansible.builtin.debug:
+    msg: >-
+      GDM is now the login screen, and remote login starts with it.
+      Restart {{ inventory_hostname }} to switch over.
+  when: gdm_enabled.changed

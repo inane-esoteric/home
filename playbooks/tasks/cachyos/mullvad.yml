@@ -1,0 +1,88 @@
+---
+# Brings Mullvad to its target state: installed, configured, logged in,
+# disconnected, and with nothing that blocks the network turned on.
+# Each step only changes something if it isn't already in that state.
+
+- name: Install Mullvad
+  community.general.pacman:
+    name: mullvad-vpn
+    state: present
+  become: true
+
+# Needed for Mullvad's tray icon under KDE
+- name: Install Mullvad's tray icon library as a dependency
+  community.general.pacman:
+    name: libappindicator-gtk3
+    state: present
+    extra_args: --asdeps
+  become: true
+
+# The mullvad CLI talks to this daemon. Running the daemon doesn't
+# connect the VPN or block traffic by itself.
+- name: Enable and start the Mullvad daemon
+  ansible.builtin.systemd_service:
+    name: mullvad-daemon
+    enabled: true
+    state: started
+  become: true
+
+# The package enables this on install. It blocks all network traffic
+# from early in boot until Mullvad connects, so keep it installed but off.
+- name: Disable and stop the early boot blocker
+  ansible.builtin.systemd_service:
+    name: mullvad-early-boot-blocking
+    enabled: false
+    state: stopped
+  become: true
+
+# auto-connect off: don't connect at boot.
+# lockdown-mode off: don't block traffic while disconnected.
+# lan allow: keep SSH and RDP from the local network working while
+# connected. (The kill switch while connected is built in and always on.)
+- name: Read Mullvad settings
+  ansible.builtin.command: mullvad {{ item.setting }} get
+  loop:
+    - { setting: auto-connect, want: 'off' }
+    - { setting: lockdown-mode, want: 'off' }
+    - { setting: lan, want: allow }
+  loop_control:
+    label: "{{ item.setting }}"
+  register: mullvad_current
+  changed_when: false
+  # Read-only, so it's safe to run in --check mode too
+  check_mode: false
+
+# The get commands end with the current value, e.g. "Autoconnect: off"
+- name: Configure Mullvad
+  ansible.builtin.command: mullvad {{ item.item.setting }} set {{ item.item.want }}
+  loop: "{{ mullvad_current.results }}"
+  loop_control:
+    label: "{{ item.item.setting }} {{ item.item.want }}"
+  when: (item.stdout | trim | split | last) != item.item.want
+
+# The account number is Mullvad's only login credential, so no_log keeps
+# it out of Ansible's output wherever it could appear.
+- name: Read the Mullvad account
+  ansible.builtin.command: mullvad account get
+  register: mullvad_account
+  changed_when: false
+  check_mode: false
+  no_log: true
+
+# Only logs in when logged out, since each login registers this machine
+# as a new device on the account. Logging in doesn't connect.
+- name: Log in to Mullvad
+  ansible.builtin.command:
+    argv: [mullvad, account, login, "{{ desktop_mullvad_number }}"]
+  when: "'Not logged in' in mullvad_account.stdout"
+  no_log: true
+
+- name: Read the Mullvad connection
+  ansible.builtin.command: mullvad status
+  register: mullvad_status
+  changed_when: false
+  check_mode: false
+
+- name: Disconnect Mullvad
+  ansible.builtin.command: mullvad disconnect
+  when: not (mullvad_status.stdout | trim).startswith('Disconnected')

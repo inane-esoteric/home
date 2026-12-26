@@ -1,0 +1,24 @@
+{
+  "name": "dev-container",
+  "dockerFile": "./dockerfiles/base.dockerfile",
+  "features": {
+    "./features/git-cli": {},
+    "./features/ansible": {},
+    "./features/pi-dev": {}
+  },
+  "mounts": [
+    "source=pi-agent-data,target=/home/developer/.pi,type=volume"
+  ],
+  "containerEnv": {
+    "ANSIBLE_CONFIG": "${containerWorkspaceFolder}/ansible.cfg"
+  },
+  "customizations": {
+    "vscode": {
+      "settings": {
+        "terminal.integrated.defaultProfile.linux": "bash",
+        "terminal.integrated.shellIntegration.enabled": true
+      }
+    }
+  },
+  "remoteUser": "developer"
+}

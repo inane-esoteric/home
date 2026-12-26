@@ -1,0 +1,60 @@
+---
+# Tailscale isn't in Fedora's repos, so it comes from Tailscale's own.
+
+# Imported up front so dnf can check the package signature without
+# asking to trust the key.
+- name: Import Tailscale's package signing key
+  ansible.builtin.rpm_key:
+    key: https://pkgs.tailscale.com/stable/fedora/repo.gpg
+    state: present
+  become: true
+
+# The same settings as Tailscale's own tailscale.repo, except
+# repo_gpgcheck is off. dnf5 can't import a key for repo metadata checks
+# without a prompt, so it would hang or fail here. Every package is still
+# signature-checked (gpgcheck), which is how Fedora's own repos work.
+- name: Add the Tailscale repo
+  ansible.builtin.yum_repository:
+    name: tailscale-stable
+    description: Tailscale stable
+    file: tailscale
+    baseurl: https://pkgs.tailscale.com/stable/fedora/$basearch
+    enabled: true
+    gpgcheck: true
+    repo_gpgcheck: false
+    gpgkey: https://pkgs.tailscale.com/stable/fedora/repo.gpg
+  become: true
+
+- name: Install Tailscale
+  ansible.builtin.dnf5:
+    name: tailscale
+    state: present
+  become: true
+
+- name: Enable and start tailscaled
+  ansible.builtin.systemd_service:
+    name: tailscaled
+    enabled: true
+    state: started
+  become: true
+
+- name: Check whether this machine is on the tailnet
+  ansible.builtin.command: tailscale status --json
+  become: true
+  register: tailscale_status
+  changed_when: false
+  failed_when: false
+  # Read-only, so it's safe to run in --check mode too
+  check_mode: false
+
+# Joins with the auth key from the vault, and only when not already
+# connected, so a re-run doesn't log in again. no_log keeps the key out
+# of Ansible's output. The machine's tailnet name defaults to its hostname.
+- name: Log in to Tailscale
+  ansible.builtin.command:
+    argv: [tailscale, up, "--auth-key={{ server_tailscale_key }}"]
+  become: true
+  no_log: true
+  when: >-
+    tailscale_status.rc != 0
+    or (tailscale_status.stdout | from_json).BackendState != 'Running'
